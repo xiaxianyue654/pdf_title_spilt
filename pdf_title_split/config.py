@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import re
 
 
 @dataclass(frozen=True)
 class HeadingDetectionConfig:
     y_tolerance: float = 2.5
+    zero_origin_epsilon: float = 1.0
     body_font_round_digits: int = 1
     repeated_margin_lines: int = 3
     repeated_margin_threshold: int = 3
@@ -17,9 +18,17 @@ class HeadingDetectionConfig:
     toc_detection_min_entries: int = 3
     max_title_length: int = 60
     min_title_length: int = 2
+    enable_orphan_heading_repair: bool = True
+    orphan_heading_text_max_length: int = 20
+    orphan_heading_requires_bold_like: bool = True
     drop_toc_pages: bool = True
     drop_repeated_headers_footers: bool = True
     decimal_deep_level_min_font_delta: float = 0.6
+    enable_ml_classifier: bool = False
+    model_dir: str | None = None
+    ml_heading_threshold: float = 0.60
+    ml_level_confidence_threshold: float = 0.45
+    ml_fallback_to_rules: bool = True
     field_like_keywords: tuple[str, ...] = (
         "地址",
         "地 址",

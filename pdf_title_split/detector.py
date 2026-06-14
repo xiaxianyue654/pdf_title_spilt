@@ -21,6 +21,7 @@ from .config import (
     RE_SECTION,
     RE_SENTENCE_END,
 )
+from .ml.infer import ModelPrediction, TitleClassifier, build_model_features, load_title_classifier
 from .models import ExtractionResult, HeadingCandidate, PdfLine, TitleNode
 from .parser import estimate_body_font_size, read_pdf_lines
 
@@ -35,11 +36,16 @@ class PatternMatch:
     reasons: list[str]
 
 
-def extract_title_tree(pdf_path: str, config: HeadingDetectionConfig | None = None) -> ExtractionResult:
+def extract_title_tree(
+    pdf_path: str,
+    config: HeadingDetectionConfig | None = None,
+    classifier: TitleClassifier | None = None,
+) -> ExtractionResult:
     detection_config = config or HeadingDetectionConfig()
     lines, metadata = read_pdf_lines(pdf_path, detection_config)
     body_font_size = estimate_body_font_size(lines, detection_config)
-    candidates = detect_heading_candidates(lines, body_font_size, detection_config)
+    active_classifier = _resolve_classifier(detection_config, classifier)
+    candidates = detect_heading_candidates(lines, body_font_size, detection_config, active_classifier)
     warnings: list[str] = []
     nodes = build_title_tree(candidates, lines, warnings)
     return ExtractionResult(
@@ -55,6 +61,7 @@ def detect_heading_candidates(
     lines: list[PdfLine],
     body_font_size: float,
     config: HeadingDetectionConfig,
+    classifier: TitleClassifier | None = None,
 ) -> list[HeadingCandidate]:
     candidates: list[HeadingCandidate] = []
     for idx, line in enumerate(lines):
@@ -67,8 +74,35 @@ def detect_heading_candidates(
             continue
         if _should_drop_match(line, match, prev_line, next_line, body_font_size, config):
             continue
-        score, reasons = _score_candidate(line, match, prev_line, next_line, body_font_size, config)
-        if score < config.heading_score_threshold:
+
+        rule_score, reasons = _score_candidate(line, match, prev_line, next_line, body_font_size, config)
+        rule_passed = rule_score >= config.heading_score_threshold
+        prediction = classifier.predict(build_model_features(line, match.pattern, match.raw_level, body_font_size)) if classifier else None
+
+        if classifier is not None:
+            decision = _apply_model_decision(match, rule_score, prediction, config)
+            if decision is None:
+                continue
+            final_level, decision_source, model_reasons = decision
+            candidates.append(
+                HeadingCandidate(
+                    line=line,
+                    title=match.title,
+                    numbering=match.numbering,
+                    pattern=match.pattern,
+                    raw_level=match.raw_level,
+                    final_level=final_level,
+                    score=min(rule_score, 1.0),
+                    reasons=reasons + model_reasons,
+                    model_heading_score=prediction.is_heading_prob,
+                    model_level=prediction.predicted_level,
+                    model_level_score=prediction.level_confidence,
+                    decision_source=decision_source,
+                )
+            )
+            continue
+
+        if not rule_passed:
             continue
         candidates.append(
             HeadingCandidate(
@@ -77,8 +111,10 @@ def detect_heading_candidates(
                 numbering=match.numbering,
                 pattern=match.pattern,
                 raw_level=match.raw_level,
-                score=min(score, 1.0),
+                final_level=match.raw_level,
+                score=min(rule_score, 1.0),
                 reasons=reasons,
+                decision_source="rule",
             )
         )
     return _deduplicate_candidates(candidates)
@@ -95,10 +131,11 @@ def build_title_tree(
     id_sequence = count(1)
 
     for candidate in candidates:
+        level = max(candidate.final_level or candidate.raw_level, 1)
         node = TitleNode(
             id=f"node-{next(id_sequence)}",
             title=candidate.title,
-            level=max(candidate.raw_level, 1),
+            level=level,
             numbering=candidate.numbering,
             page_start=candidate.line.page_number,
             line_start=candidate.line.line_number,
@@ -106,6 +143,10 @@ def build_title_tree(
             line_end_hint=None,
             score=candidate.score,
             pattern=candidate.pattern,
+            model_heading_score=candidate.model_heading_score,
+            model_level=candidate.model_level,
+            model_level_score=candidate.model_level_score,
+            decision_source=candidate.decision_source,
         )
 
         while stack and stack[-1].level >= node.level:
@@ -338,63 +379,102 @@ def _should_drop_match(
     body_font_size: float,
     config: HeadingDetectionConfig,
 ) -> bool:
+    return bool(_collect_drop_reasons(line, match, prev_line, next_line, body_font_size, config))
+
+
+def _collect_drop_reasons(
+    line: PdfLine,
+    match: PatternMatch,
+    prev_line: PdfLine | None,
+    next_line: PdfLine | None,
+    body_font_size: float,
+    config: HeadingDetectionConfig,
+) -> list[str]:
     title = match.title
+    reasons: list[str] = []
     if len(title) <= 1 or title in {"如有", "无", "/"}:
-        return True
+        reasons.append("empty_or_placeholder")
+        return reasons
 
     if match.pattern == "unstyled_centered":
         if line.page_number <= 2:
-            return True
+            reasons.append("front_matter_centered")
         if title.startswith(("（", "(")) or "提示" in title:
-            return True
+            reasons.append("centered_prompt_like")
         if prev_line and prev_line.page_number == line.page_number and prev_line.centered_score >= 0.9:
-            return True
+            reasons.append("centered_after_centered")
         if next_line and RE_ALNUM_CODE.fullmatch(next_line.text):
-            return True
-        return False
-
-    has_field_keyword = _contains_any(title, config.field_like_keywords)
-    has_narrative_keyword = _contains_any(title, config.narrative_keywords)
-    has_engineering_unit = _contains_any(title, config.engineering_unit_keywords)
+            reasons.append("centered_followed_by_code")
+        return reasons
 
     if match.pattern in {"decimal", "section"}:
-        if has_field_keyword or has_narrative_keyword:
-            return True
-        if ("：" in title or ":" in title) and len(title.split("：")[-1].split(":")[-1].strip()) > 2:
-            return True
-        if title.endswith(("为", "和", "及", "的", "、")):
-            return True
-        if not _contains_cjk(title) and _digit_ratio(title) > 0.30:
-            return True
-        if _looks_like_location_fragment(title):
-            return True
         if title.startswith(("（", "(", "☐", "□", "/")):
-            return True
-        if title.endswith(("的", "及", "和", "、")) and match.pattern not in {"chapter", "part"}:
-            return True
-        if len(title) > 24 and not line.is_bold_like and line.centered_score < 0.88:
-            return True
-        if title.count(" ") >= 5 and len(title) > 16 and not line.is_bold_like:
-            return True
-        if len((match.numbering or "").split(".")) >= 3 and line.font_size_max < body_font_size + config.decimal_deep_level_min_font_delta:
-            return True
-        if next_line and next_line.page_number == line.page_number and next_line.text.startswith("-"):
-            return True
+            reasons.append("starts_with_marker")
+        if title.endswith(("为", "的", "及", "和", "、")):
+            reasons.append("ends_with_fragment")
+        if not _contains_cjk(title) and _digit_ratio(title) > 0.30:
+            reasons.append("non_cjk_digit_heavy")
+        if _looks_like_location_fragment(title):
+            reasons.append("location_fragment")
         if RE_LONG_DATE.search(title) or RE_HEAVY_DIGITS.search(title):
-            return True
-        if has_engineering_unit:
-            return True
+            reasons.append("date_or_heavy_digits")
+        if _contains_any(title, config.engineering_unit_keywords):
+            reasons.append("engineering_unit")
+        if ("：" in title or ":" in title) and len(title.split("：")[-1].split(":")[-1].strip()) > 2:
+            reasons.append("colon_with_content")
+        if len((match.numbering or "").split(".")) >= 3 and line.font_size_max < body_font_size + config.decimal_deep_level_min_font_delta:
+            reasons.append("deep_decimal_without_font_advantage")
+        if len(title) > 24 and not line.is_bold_like and line.centered_score < 0.88:
+            reasons.append("too_long_without_style")
+        if title.count(" ") >= 5 and len(title) > 16 and not line.is_bold_like:
+            reasons.append("too_many_spaces")
+        if next_line and next_line.page_number == line.page_number and next_line.text.startswith("-"):
+            reasons.append("followed_by_list_item")
 
-    if match.pattern in {"cn_list", "cn_paren"}:
-        if len(title) > 22 and not line.is_bold_like:
-            return True
-        if _digit_ratio(title) > 0.35:
-            return True
+    if match.pattern in {"cn_list", "cn_paren"} and len(title) > 22 and not line.is_bold_like:
+        reasons.append("cn_title_too_long")
 
-    if RE_DECIMAL.match(title) or RE_SECTION.match(title):
-        return True
+    return reasons
 
-    return False
+
+def _apply_model_decision(
+    match: PatternMatch,
+    rule_score: float,
+    prediction: ModelPrediction,
+    config: HeadingDetectionConfig,
+) -> tuple[int, str, list[str]] | None:
+    extra_reasons: list[str] = []
+    if prediction.is_heading_prob < config.ml_heading_threshold:
+        if config.ml_fallback_to_rules and rule_score >= config.heading_score_threshold:
+            extra_reasons.append("ml_rejected_rule_fallback")
+            return match.raw_level, "rule_fallback", extra_reasons
+        return None
+
+    predicted_level = prediction.predicted_level if prediction.predicted_level > 0 else match.raw_level
+    if abs(predicted_level - match.raw_level) >= 2:
+        if prediction.level_confidence < config.ml_level_confidence_threshold:
+            extra_reasons.append("ml_level_low_confidence_rule_level")
+            return match.raw_level, "rule+ml", extra_reasons
+        clamped = max(1, min(predicted_level, match.raw_level + 1))
+        extra_reasons.append("ml_level_clamped")
+        return clamped, "rule+ml", extra_reasons
+
+    if prediction.level_confidence < config.ml_level_confidence_threshold:
+        extra_reasons.append("ml_level_low_confidence_rule_level")
+        return match.raw_level, "rule+ml", extra_reasons
+
+    extra_reasons.append("ml_accepted")
+    return predicted_level, "rule+ml", extra_reasons
+
+
+def _resolve_classifier(config: HeadingDetectionConfig, classifier: TitleClassifier | None) -> TitleClassifier | None:
+    if classifier is not None:
+        return classifier
+    if not config.enable_ml_classifier:
+        return None
+    if not config.model_dir:
+        raise ValueError("ML classifier is enabled but model_dir is not set.")
+    return load_title_classifier(config.model_dir)
 
 
 def _clean_title(title: str, fallback: str) -> str:
@@ -432,7 +512,7 @@ def _deduplicate_candidates(candidates: list[HeadingCandidate]) -> list[HeadingC
             seen[key] = candidate
     return sorted(
         seen.values(),
-        key=lambda item: (item.line.page_number, item.line.line_number, item.raw_level, item.title),
+        key=lambda item: (item.line.page_number, item.line.line_number, item.final_level or item.raw_level, item.title),
     )
 
 

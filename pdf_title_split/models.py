@@ -76,6 +76,11 @@ class HeadingCandidate:
     raw_level: int
     score: float
     reasons: list[str]
+    final_level: int | None = None
+    model_heading_score: float | None = None
+    model_level: int | None = None
+    model_level_score: float | None = None
+    decision_source: str = "rule"
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -83,8 +88,13 @@ class HeadingCandidate:
             "numbering": self.numbering,
             "pattern": self.pattern,
             "raw_level": self.raw_level,
+            "final_level": self.final_level,
             "score": round(self.score, 3),
             "reasons": list(self.reasons),
+            "model_heading_score": None if self.model_heading_score is None else round(self.model_heading_score, 3),
+            "model_level": self.model_level,
+            "model_level_score": None if self.model_level_score is None else round(self.model_level_score, 3),
+            "decision_source": self.decision_source,
         }
         payload.update(self.line.to_dict())
         return payload
@@ -102,6 +112,10 @@ class TitleNode:
     line_end_hint: int | None
     score: float
     pattern: str
+    model_heading_score: float | None = None
+    model_level: int | None = None
+    model_level_score: float | None = None
+    decision_source: str = "rule"
     children: list["TitleNode"] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -116,6 +130,10 @@ class TitleNode:
             "line_end_hint": self.line_end_hint,
             "score": round(self.score, 3),
             "pattern": self.pattern,
+            "model_heading_score": None if self.model_heading_score is None else round(self.model_heading_score, 3),
+            "model_level": self.model_level,
+            "model_level_score": None if self.model_level_score is None else round(self.model_level_score, 3),
+            "decision_source": self.decision_source,
             "children": [child.to_dict() for child in self.children],
         }
 
